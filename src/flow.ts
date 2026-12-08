@@ -68,8 +68,10 @@ export async function runFlow(mcpUrl: string, clientId: string, openBrowser: Ope
     if (stepUp.error !== 'insufficient_scope') throw new Error(`Expected insufficient_scope, got ${stepUp.error}.`)
 
     log('')
-    log(`Step-up. The client runs steps 5 to 9 again, asking for scope="${stepUp.scope}"`)
-    tokens.push(await sign(stepUp.scope))
+    // The 403 names the scopes the call needs; without them, ask for every scope the server supports.
+    const more = stepUp.scope ?? resource.scopes_supported?.join(' ') ?? ''
+    log(`Step-up. The client runs steps 5 to 9 again, asking for scope="${more}"`)
+    tokens.push(await sign(more))
     token = tokens[1].access_token
 
     step(log, 10, 'The same call with the new token')
