@@ -2,7 +2,7 @@
 // code for an access token. It is its own HTTP server, separate from the MCP server (in production it could be Okta,
 // Entra ID or Auth0).
 import { timingSafeEqual } from 'node:crypto'
-import { CODE_LIFETIME_SECONDS, SCOPES, TOKEN_LIFETIME_SECONDS } from './config.js'
+import { CODE_LIFETIME_SECONDS, READ, SCOPES, TOKEN_LIFETIME_SECONDS } from './config.js'
 import type { ClientMetadata } from './client-metadata.js'
 import type { Handler } from './http.js'
 import { quiet, shorten, shortenUrl, type Log } from './log.js'
@@ -102,9 +102,10 @@ export async function fetchClientMetadata(clientId: string, log: Log = quiet): P
   const loopback = url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)
   if (url.protocol !== 'https:' && !loopback) throw new Error('The client ID must be an https URL.')
   log(`  authorization server → GET ${clientId}`)
+  // The authorization server fetches a URL the client chose, so the fetch is bounded: no redirects, 5 seconds, 5 KB.
   const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000) })
   if (!response.ok) throw new Error(`The client metadata document answered ${response.status}.`)
-  const document = (await response.json()) as ClientMetadata
+  const document = JSON.parse(await readLimited(response, CLIENT_METADATA_MAX_BYTES)) as ClientMetadata
   log(`  authorization server ← ${response.status} {"client_name":"${document.client_name}","redirect_uris":${JSON.stringify(document.redirect_uris)}}`)
   if (document.client_id !== clientId) throw new Error('The client metadata document names another client ID.')
   if (!Array.isArray(document.redirect_uris) || document.redirect_uris.length === 0) throw new Error('The client metadata document lists no redirect URIs.')
@@ -112,13 +113,42 @@ export async function fetchClientMetadata(clientId: string, log: Log = quiet): P
   return document
 }
 
+/** The largest client ID metadata document the authorization server reads. */
+export const CLIENT_METADATA_MAX_BYTES = 5 * 1024
+
+/** A response body as text, refused once it passes `limit` bytes, without reading the rest. */
+async function readLimited(response: Response, limit: number): Promise<string> {
+  const declared = Number(response.headers.get('Content-Length') ?? 0)
+  if (declared > limit) throw new Error(`The client metadata document is larger than ${limit} bytes.`)
+  const reader = response.body?.getReader()
+  if (reader === undefined) return ''
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > limit) {
+      await reader.cancel()
+      throw new Error(`The client metadata document is larger than ${limit} bytes.`)
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
 const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
 
-/** The consent page: the client's name, where the access will be sent, and one checkbox per scope. */
+/**
+ * The consent page: the client's name, where the access will be sent, and one checkbox per scope. The scopes the
+ * client asked for are ticked, and the person can untick them; the others are shown unticked and disabled, since only
+ * what was asked for can be granted.
+ */
 export function consentPage(request: AuthorizationRequest, requestId: string): string {
   const boxes = Object.entries(SCOPES).map(([scope, label]) => {
-    const checked = request.scopes.includes(scope) ? ' checked' : ''
-    return `<label><input type="checkbox" name="scope" value="${escapeHtml(scope)}"${checked}> ${escapeHtml(label)} (${escapeHtml(scope)})</label><br>`
+    const state = request.scopes.includes(scope) ? ' checked' : ' disabled'
+    const note = request.scopes.includes(scope) ? '' : ' (not asked for by the app)'
+    return `<label><input type="checkbox" name="scope" value="${escapeHtml(scope)}"${state}> ${escapeHtml(label)} (${escapeHtml(scope)})${note}</label><br>`
   })
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Allow ${escapeHtml(request.clientName)}?</title></head>
@@ -172,6 +202,15 @@ export function authorizationServer(options: AuthorizationServerOptions): Handle
   const pending = new Map<string, AuthorizationRequest>()
   const codes = new Map<string, CodeRecord>()
 
+  /** Drops consent requests and codes past their lifetime, so neither map grows without bound. */
+  function purgeExpired(): void {
+    const time = now()
+    for (const [id, request] of pending) if (request.expiresAt < time) pending.delete(id)
+    // A code is kept 10 minutes past its expiry, so a late or repeated use gets a precise error (and, if repeated,
+    // revokes its tokens) rather than "unknown".
+    for (const [hash, record] of codes) if (record.expiresAt + 600 < time) codes.delete(hash)
+  }
+
   /** GET /authorize: validate the request, fetch the client's metadata, show the consent page. */
   async function showConsent(url: URL): Promise<Response> {
     const query = url.searchParams
@@ -201,8 +240,10 @@ export function authorizationServer(options: AuthorizationServerOptions): Handle
     if (query.get('code_challenge_method') !== 'S256' || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) return refuse('invalid_request', 'PKCE with S256 is required.')
     const resource = query.get('resource') ?? ''
     if (!resources.includes(resource)) return refuse('invalid_target', 'The resource is not one this server issues tokens for.')
-    const scopes = (query.get('scope') ?? '').split(' ').filter(Boolean)
-    if (scopes.length === 0 || scopes.some((scope) => !(scope in SCOPES))) return refuse('invalid_scope', 'Unknown or missing scope.')
+    // With no scope parameter the default is read access.
+    const asked = (query.get('scope') ?? '').split(' ').filter(Boolean)
+    const scopes = asked.length === 0 ? [READ] : asked
+    if (scopes.some((scope) => !(scope in SCOPES))) return refuse('invalid_scope', 'Unknown scope.')
 
     const requestId = randomValue()
     const request: AuthorizationRequest = {
@@ -216,6 +257,9 @@ export function authorizationServer(options: AuthorizationServerOptions): Handle
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'Set-Cookie': `consent=${request.browserBinding}; HttpOnly; SameSite=Strict; Path=/authorize`,
+        // No other site may show this page in a frame, where a click on Allow could be tricked (clickjacking).
+        'Content-Security-Policy': "frame-ancestors 'none'",
+        'X-Frame-Options': 'DENY',
       },
     })
   }
@@ -229,7 +273,8 @@ export function authorizationServer(options: AuthorizationServerOptions): Handle
     const cookie = /(?:^|;\s*)consent=([^;]+)/.exec(request.headers.get('Cookie') ?? '')?.[1]
     if (asked === undefined || asked.expiresAt < now() || cookie !== asked.browserBinding) return errorPage(400, 'This consent page has expired. Start again from the app.')
 
-    const granted = form.getAll('scope').filter((scope) => scope in SCOPES)
+    // Only scopes the client asked for and the person left ticked are granted.
+    const granted = form.getAll('scope').filter((scope) => asked.scopes.includes(scope))
     log(`  browser → POST /authorize decision=${form.get('decision')} scope=${granted.join(' ')}`)
     if (form.get('decision') !== 'allow' || granted.length === 0) {
       return redirectToClient(asked.redirectUri, issuer, { error: 'access_denied', error_description: 'The request was denied.', state: asked.state })
@@ -279,6 +324,7 @@ export function authorizationServer(options: AuthorizationServerOptions): Handle
 
   return async (request) => {
     const url = new URL(request.url)
+    purgeExpired()
     if (request.method === 'GET' && url.pathname === '/.well-known/oauth-authorization-server') return Response.json(authorizationServerMetadata(issuer))
     if (request.method === 'GET' && url.pathname === '/authorize') return showConsent(url)
     if (request.method === 'POST' && url.pathname === '/authorize') return approve(request)

@@ -13,7 +13,7 @@ console.log('Your browser opens twice: approve "Read your documents", then "Remo
 try {
   const result = await runFlow(servers.mcpUrl, servers.clientId, openInBrowser, log)
   console.log('')
-  console.log(`Done. ${result.removed} The second token's scope: ${result.tokens[1].scope}.`)
+  console.log(`Done. ${result.removed} The last token's scope: ${result.tokens.at(-1)?.scope}.`)
 } catch (error) {
   console.error('')
   console.error(`The flow stopped: ${(error as Error).message}`)

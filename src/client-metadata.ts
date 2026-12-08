@@ -2,7 +2,7 @@
 // to learn the client's name and the redirect URIs it may use, so the client needs no registration in advance.
 // A real client serves this document over HTTPS (Claude Code's is on claude.ai); here a tiny static server on
 // 127.0.0.1 serves it over HTTP, which the authorization server accepts only for a loopback host.
-import { READ, REGISTERED_REDIRECT_URI, WRITE } from './config.js'
+import { READ, REGISTERED_REDIRECT_URIS, WRITE } from './config.js'
 import type { Handler } from './http.js'
 
 export const CLIENT_METADATA_PATH = '/client-metadata.json'
@@ -22,7 +22,7 @@ export function clientMetadataDocument(clientId: string): ClientMetadata {
   return {
     client_id: clientId,
     client_name: 'MCP OAuth flow example client',
-    redirect_uris: [REGISTERED_REDIRECT_URI],
+    redirect_uris: REGISTERED_REDIRECT_URIS,
     grant_types: ['authorization_code'],
     response_types: ['code'],
     // A public client: it has no secret, which is why it must use PKCE.
