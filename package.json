@@ -1,0 +1,22 @@
+{
+  "name": "mcp-oauth-flow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The OAuth 2.1 flow an MCP client follows to connect to an MCP server, step by step and runnable: discovery, PKCE, a loopback redirect, the token exchange and the step-up, in TypeScript with tests.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "tsc -p . && node out/src/main.js",
+    "test": "tsc -p . && node --test --test-reporter=spec out/test/flow.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.4.0",
+    "typescript": "5.8.3"
+  }
+}
